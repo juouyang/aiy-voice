@@ -1,14 +1,14 @@
 [Unit]
-Description=AIY unified button Echo and shutdown daemon
+Description=AIY unified OpenAI voice and shutdown daemon
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=ju
-Group=ju
-WorkingDirectory=/home/ju/aiy-voice
-ExecStart=/home/ju/aiy-voice/run-button-daemon.sh
+User=@AIY_USER@
+Group=@AIY_GROUP@
+WorkingDirectory=@AIY_PROJECT_DIR@
+ExecStart=@AIY_PROJECT_DIR@/run-button-daemon.sh
 Restart=always
 RestartSec=2
 

@@ -1,19 +1,15 @@
 #!/usr/bin/env python3
-"""Single-owner AIY button daemon for network voice confirmation and shutdown."""
+"""Single-owner AIY button daemon for OpenAI voice conversations and shutdown."""
 
-import json
 import os
 import queue
-import random
 import shutil
 import signal
 import subprocess
 import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -51,7 +47,6 @@ from openai_realtime_voice import (
     OpenAIRealtimeVoiceAssistant,
     write_pcm24k_wav,
 )
-from opencode_voice import OpenCodeVoiceAssistant
 
 PROJECT_DIR = Path(__file__).resolve().parent
 POLL_SEC = float(os.getenv("AIY_BUTTON_POLL_SEC", "0.02"))
@@ -76,24 +71,6 @@ OUTPUT_VOLUME_CONFIG_PATH = Path(
 )
 OUTPUT_VOLUME_PROFILES = ("quiet", "normal", "loud")
 OUTPUT_VOLUME_GAINS = {"quiet": 0.35, "normal": 0.65, "loud": 1.00}
-OMLX_BASE_URL = os.getenv("OMLX_BASE_URL", "").rstrip("/")
-OMLX_API_KEY = os.getenv("OMLX_API_KEY", "")
-OMLX_TIMEOUT_SEC = float(os.getenv("AIY_OMLX_TIMEOUT_SEC", "30"))
-OMLX_MAX_UPLOAD_BYTES = int(os.getenv("AIY_OMLX_MAX_UPLOAD_BYTES", "20971520"))
-OMLX_ASR_MODEL = os.getenv("AIY_OMLX_ASR_MODEL", "Qwen3-ASR-0.6B-8bit")
-OMLX_TTS_MODEL = os.getenv(
-    "AIY_OMLX_TTS_MODEL", "Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit"
-)
-OMLX_TTS_VOICE = os.getenv("AIY_OMLX_TTS_VOICE", "Uncle_Fu")
-OMLX_TTS_VOICES = tuple(
-    voice.strip()
-    for voice in os.getenv("AIY_OMLX_TTS_VOICES", "").split(",")
-    if voice.strip()
-) or (OMLX_TTS_VOICE,)
-OMLX_TTS_LANGUAGE = os.getenv("AIY_OMLX_TTS_LANGUAGE", "Chinese")
-OMLX_TTS_INSTRUCTIONS = os.getenv("AIY_OMLX_TTS_INSTRUCTIONS", "越清楚越好。")
-OMLX_TTS_PREFIX = os.getenv("AIY_OMLX_TTS_PREFIX", "你剛剛說：")
-VOICE_BACKEND = os.getenv("AIY_VOICE_BACKEND", "opencode_omlx").strip().lower()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_REALTIME_MODEL = os.getenv("AIY_OPENAI_REALTIME_MODEL", "gpt-realtime-2.1")
 OPENAI_REALTIME_VOICE = os.getenv("AIY_OPENAI_REALTIME_VOICE", "marin")
@@ -117,21 +94,8 @@ OPENAI_SAFETY_IDENTIFIER = os.getenv("AIY_OPENAI_SAFETY_IDENTIFIER", "")
 NTFY_BASE_URL = os.getenv("NTFY_BASE_URL", "").rstrip("/")
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "")
 NTFY_TIMEOUT_SEC = float(os.getenv("AIY_NTFY_TIMEOUT_SEC", "5"))
-OPENCODE_BASE_URL = os.getenv("AIY_OPENCODE_BASE_URL", "").rstrip("/")
-OPENCODE_USERNAME = os.getenv("AIY_OPENCODE_USERNAME", "")
-OPENCODE_PASSWORD = os.getenv("AIY_OPENCODE_PASSWORD", "")
-OPENCODE_MODEL = os.getenv("AIY_OPENCODE_MODEL", "openai/gpt-5.6-luna-fast")
-OPENCODE_TIMEOUT_SEC = float(os.getenv("AIY_OPENCODE_TIMEOUT_SEC", "45"))
-AGENT_MAX_INPUT_CHARS = int(os.getenv("AIY_AGENT_MAX_INPUT_CHARS", "600"))
 AGENT_MAX_REPLY_CHARS = int(os.getenv("AIY_AGENT_MAX_REPLY_CHARS", "120"))
 MEMORY_WINDOW_SEC = float(os.getenv("AIY_MEMORY_WINDOW_SEC", "180"))
-MEMORY_MAX_TURNS = int(os.getenv("AIY_MEMORY_MAX_TURNS", "0"))
-OPENCODE_SESSION_STATE_PATH = Path(
-    os.getenv(
-        "AIY_OPENCODE_SESSION_STATE_PATH",
-        str(Path.home() / ".local" / "state" / "aiy-voice" / "opencode-sessions.json"),
-    )
-)
 ASSISTANT_PROFILE_PATH = Path(
     os.getenv(
         "AIY_ASSISTANT_PROFILE_PATH",
@@ -437,70 +401,7 @@ def delete_file(path: Path | None) -> None:
             pass
 
 
-def omlx_config_error() -> str | None:
-    if not OMLX_BASE_URL:
-        return "OMLX_BASE_URL is not configured"
-    if not OMLX_API_KEY:
-        return "OMLX_API_KEY is not configured"
-    return None
-
-
-def post_omlx(path: str, body: bytes, content_type: str) -> bytes:
-    request = urllib.request.Request(
-        f"{OMLX_BASE_URL}{path}",
-        data=body,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {OMLX_API_KEY}",
-            "Content-Type": content_type,
-        },
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=OMLX_TIMEOUT_SEC) as response:
-            return response.read()
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"{path} returned HTTP {exc.code}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"{path} is unreachable: {exc.reason}") from exc
-
-
-def parse_opencode_model() -> tuple[str, str] | None:
-    provider_id, separator, model_id = OPENCODE_MODEL.partition("/")
-    if not separator or not provider_id or not model_id or "/" in model_id:
-        return None
-    return provider_id, model_id
-
-
-def opencode_config_error() -> str | None:
-    parsed_url = urllib.parse.urlparse(OPENCODE_BASE_URL)
-    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
-        return "AIY_OPENCODE_BASE_URL must be an absolute HTTP(S) URL"
-    if not OPENCODE_USERNAME:
-        return "AIY_OPENCODE_USERNAME is not configured"
-    if not OPENCODE_PASSWORD:
-        return "AIY_OPENCODE_PASSWORD is not configured"
-    if parse_opencode_model() is None:
-        return "AIY_OPENCODE_MODEL must use provider/model format"
-    if OPENCODE_TIMEOUT_SEC <= 0:
-        return "AIY_OPENCODE_TIMEOUT_SEC must be positive"
-    if AGENT_MAX_INPUT_CHARS < 1:
-        return "AIY_AGENT_MAX_INPUT_CHARS must be positive"
-    if AGENT_MAX_REPLY_CHARS < 1:
-        return "AIY_AGENT_MAX_REPLY_CHARS must be positive"
-    if MEMORY_WINDOW_SEC <= 0:
-        return "AIY_MEMORY_WINDOW_SEC must be positive"
-    if MEMORY_MAX_TURNS < 0:
-        return "AIY_MEMORY_MAX_TURNS must be zero or positive"
-    if ASSISTANT_PROFILE_MAX_CHARS < 1:
-        return "AIY_ASSISTANT_PROFILE_MAX_CHARS must be positive"
-    try:
-        ZoneInfo(ASSISTANT_TIMEZONE)
-    except ZoneInfoNotFoundError:
-        return "AIY_ASSISTANT_TIMEZONE is invalid"
-    return None
-
-
-def realtime_config_error() -> str | None:
+def config_error() -> str | None:
     if not OPENAI_API_KEY:
         return "OPENAI_API_KEY is not configured"
     if not OPENAI_REALTIME_MODEL:
@@ -520,22 +421,15 @@ def realtime_config_error() -> str | None:
             return "AIY_OPENAI_WEB_SEARCH_MAX_RESULT_CHARS must be at least 200"
     if MEMORY_WINDOW_SEC <= 0:
         return "AIY_MEMORY_WINDOW_SEC must be positive"
+    if AGENT_MAX_REPLY_CHARS < 1:
+        return "AIY_AGENT_MAX_REPLY_CHARS must be positive"
+    if ASSISTANT_PROFILE_MAX_CHARS < 1:
+        return "AIY_ASSISTANT_PROFILE_MAX_CHARS must be positive"
     try:
         ZoneInfo(ASSISTANT_TIMEZONE)
     except ZoneInfoNotFoundError:
         return "AIY_ASSISTANT_TIMEZONE is invalid"
     return None
-
-
-def voice_backend_config_error() -> str | None:
-    if VOICE_BACKEND == "opencode_omlx":
-        return opencode_config_error()
-    if VOICE_BACKEND == "openai_realtime":
-        return realtime_config_error()
-    return (
-        "AIY_VOICE_BACKEND must be either 'opencode_omlx' or "
-        "'openai_realtime'"
-    )
 
 
 def limit_spoken_reply(reply: str) -> str:
@@ -549,12 +443,6 @@ def limit_spoken_reply(reply: str) -> str:
     if sentence_end >= AGENT_MAX_REPLY_CHARS // 2:
         return clipped[: sentence_end + 1]
     return clipped.rstrip("，、；：,. ") + "。"
-
-
-def limit_agent_input(transcript: str) -> str:
-    """Bound an ASR result before it enters the remote agent session."""
-    normalized = " ".join(transcript.split())
-    return normalized[:AGENT_MAX_INPUT_CHARS]
 
 
 def current_time_context() -> str:
@@ -580,20 +468,14 @@ def load_assistant_profile() -> str:
         return ""
 
 
-def build_agent_system_prompt(*, enable_web: bool, realtime_web_search: bool = False) -> str:
-    """Build trusted context for the selected remote AI backend."""
-    if realtime_web_search:
+def build_agent_system_prompt(*, enable_web: bool) -> str:
+    """Build trusted context for the OpenAI Realtime voice assistant."""
+    if enable_web:
         web_capability = (
             "你可在確實需要目前、近期、未來或其他會變動的公開資訊時，"
             "呼叫唯一的 search_web 功能；一般聊天、本機時間與既有對話內容不可呼叫。"
             "除了這項功能外，你無法存取網頁、檔案、執行指令、控制硬體或存取帳號；"
             "不可聲稱已完成這些事。"
-        )
-    elif enable_web:
-        web_capability = (
-            "你可依問題需要自行使用 websearch 與 webfetch 取得公開網路資料；"
-            "一般聊天或本機時間問題不必查網。除了這兩項工具以外，你無法存取檔案、"
-            "執行指令、控制硬體或存取帳號；不可聲稱已完成這些事。"
         )
     else:
         web_capability = (
@@ -625,40 +507,19 @@ def build_agent_system_prompt(*, enable_web: bool, realtime_web_search: bool = F
     return "\n\n".join(context_parts)
 
 
-def format_agent_input(transcript: str) -> str:
-    """Treat the ASR transcript as untrusted user content."""
-    return "<user_transcript>\n" + limit_agent_input(transcript) + "\n</user_transcript>"
-
-
-def create_voice_assistant() -> OpenCodeVoiceAssistant | OpenAIRealtimeVoiceAssistant:
-    if VOICE_BACKEND == "openai_realtime":
-        return OpenAIRealtimeVoiceAssistant(
-            OPENAI_API_KEY,
-            OPENAI_REALTIME_MODEL,
-            OPENAI_REALTIME_VOICE,
-            OPENAI_REALTIME_TIMEOUT_SEC,
-            MEMORY_WINDOW_SEC,
-            OPENAI_REALTIME_TRANSCRIBE_MODEL,
-            OPENAI_WEB_SEARCH_ENABLED,
-            OPENAI_WEB_SEARCH_MODEL,
-            OPENAI_WEB_SEARCH_TIMEOUT_SEC,
-            OPENAI_WEB_SEARCH_MAX_RESULT_CHARS,
-            OPENAI_SAFETY_IDENTIFIER,
-        )
-
-    model = parse_opencode_model()
-    if model is None:
-        raise RuntimeError("AIY_OPENCODE_MODEL must use provider/model format")
-    return OpenCodeVoiceAssistant(
-        OPENCODE_BASE_URL,
-        OPENCODE_USERNAME,
-        OPENCODE_PASSWORD,
-        model[0],
-        model[1],
-        OPENCODE_TIMEOUT_SEC,
+def create_voice_assistant() -> OpenAIRealtimeVoiceAssistant:
+    return OpenAIRealtimeVoiceAssistant(
+        OPENAI_API_KEY,
+        OPENAI_REALTIME_MODEL,
+        OPENAI_REALTIME_VOICE,
+        OPENAI_REALTIME_TIMEOUT_SEC,
         MEMORY_WINDOW_SEC,
-        MEMORY_MAX_TURNS,
-        OPENCODE_SESSION_STATE_PATH,
+        OPENAI_REALTIME_TRANSCRIBE_MODEL,
+        OPENAI_WEB_SEARCH_ENABLED,
+        OPENAI_WEB_SEARCH_MODEL,
+        OPENAI_WEB_SEARCH_TIMEOUT_SEC,
+        OPENAI_WEB_SEARCH_MAX_RESULT_CHARS,
+        OPENAI_SAFETY_IDENTIFIER,
     )
 
 
@@ -721,129 +582,19 @@ def start_ntfy_voice_notification(
         print(f"[ntfy] notification could not start (ignored): {exc}")
 
 
-def encode_transcription_request(wav_path: Path) -> tuple[bytes, str]:
-    if wav_path.stat().st_size > OMLX_MAX_UPLOAD_BYTES:
-        raise RuntimeError("recording exceeds the configured upload limit")
-
-    boundary = f"----aiy-voice-{uuid.uuid4().hex}"
-    body = bytearray()
-
-    def add_field(name: str, value: str) -> None:
-        body.extend(f"--{boundary}\r\n".encode())
-        body.extend(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
-        body.extend(value.encode())
-        body.extend(b"\r\n")
-
-    add_field("model", OMLX_ASR_MODEL)
-    add_field("language", OMLX_TTS_LANGUAGE)
-    body.extend(f"--{boundary}\r\n".encode())
-    body.extend(
-        b'Content-Disposition: form-data; name="file"; filename="recording.wav"\r\n'
-    )
-    body.extend(b"Content-Type: audio/wav\r\n\r\n")
-    body.extend(wav_path.read_bytes())
-    body.extend(b"\r\n")
-    body.extend(f"--{boundary}--\r\n".encode())
-
-    return bytes(body), f"multipart/form-data; boundary={boundary}"
-
-
-def run_opencode_voice_loop(
-    job_id: int,
-    wav_path: Path,
-    assistant: OpenCodeVoiceAssistant,
-    results: queue.Queue[VoiceLoopResult],
-) -> None:
-    reply_path = PLAY_WAV_PATH.with_name(f"aiy-tts-reply-{job_id}.wav")
-    temporary_reply_path = reply_path.with_suffix(".wav.tmp")
-    agent_turn = False
-    try:
-        config_error = omlx_config_error()
-        if config_error:
-            raise RuntimeError(config_error)
-
-        request_body, content_type = encode_transcription_request(wav_path)
-        transcription = json.loads(
-            post_omlx("/v1/audio/transcriptions", request_body, content_type)
-        )
-        transcript = str(transcription.get("text", "")).strip()
-        if not transcript:
-            raise RuntimeError("ASR returned no text")
-
-        tts_input = f"{OMLX_TTS_PREFIX}{transcript}" if OMLX_TTS_PREFIX else transcript
-        ai_reply = None
-        try:
-            config_error = opencode_config_error()
-            if config_error:
-                raise RuntimeError(config_error)
-            agent_result = assistant.ask(
-                format_agent_input(transcript),
-                build_agent_system_prompt(enable_web=True),
-                enable_web=True,
-            )
-            ai_reply = limit_spoken_reply(agent_result.text)
-            if not ai_reply:
-                raise RuntimeError("OpenCode returned no spoken reply")
-        except Exception as exc:
-            print(f"[ai] reply unavailable; using ASR confirmation: {exc}")
-        else:
-            tts_input = ai_reply
-            agent_turn = True
-            print(
-                f"[ai] OpenCode reply ready ({assistant.model_label}; "
-                f"settled={agent_result.elapsed_ms} ms, web tools available)"
-            )
-        start_ntfy_voice_notification(job_id, transcript, ai_reply)
-        tts_voice = random.choice(OMLX_TTS_VOICES)
-        print(f"[tts] selected voice: {tts_voice}")
-        tts_request = json.dumps(
-            {
-                "model": OMLX_TTS_MODEL,
-                "input": tts_input,
-                "voice": tts_voice,
-                "language": OMLX_TTS_LANGUAGE,
-                "instructions": OMLX_TTS_INSTRUCTIONS,
-                "speed": 1.0,
-                "response_format": "wav",
-            },
-            ensure_ascii=False,
-        ).encode()
-        audio = post_omlx("/v1/audio/speech", tts_request, "application/json")
-        if len(audio) <= 44 or audio[:4] != b"RIFF":
-            raise RuntimeError("TTS did not return a WAV file")
-
-        temporary_reply_path.write_bytes(audio)
-        temporary_reply_path.replace(reply_path)
-        results.put(
-            VoiceLoopResult(
-                job_id=job_id, reply_path=reply_path, agent_turn=agent_turn
-            )
-        )
-    except Exception as exc:
-        delete_file(temporary_reply_path)
-        delete_file(reply_path)
-        assistant.discard_unheard_turn()
-        results.put(VoiceLoopResult(job_id=job_id, error=str(exc)))
-    finally:
-        delete_file(wav_path)
-
-
-def run_openai_realtime_voice_loop(
+def run_voice_loop(
     job_id: int,
     wav_path: Path,
     assistant: OpenAIRealtimeVoiceAssistant,
     results: queue.Queue[VoiceLoopResult],
 ) -> None:
-    """Run one all-cloud audio turn without Mac mini or OpenCode dependencies."""
+    """Run one direct OpenAI Realtime audio turn."""
     reply_path = PLAY_WAV_PATH.with_name(f"aiy-realtime-reply-{job_id}.wav")
     temporary_reply_path = reply_path.with_suffix(".wav.tmp")
     try:
         result = assistant.ask_wav(
             wav_path,
-            build_agent_system_prompt(
-                enable_web=assistant.web_search_enabled,
-                realtime_web_search=assistant.web_search_enabled,
-            ),
+            build_agent_system_prompt(enable_web=assistant.web_search_enabled),
         )
         transcript = result.input_transcript or "（OpenAI 未回傳輸入逐字稿）"
         ai_reply = limit_spoken_reply(result.output_transcript)
@@ -871,31 +622,10 @@ def run_openai_realtime_voice_loop(
         delete_file(wav_path)
 
 
-def run_voice_loop(
-    job_id: int,
-    wav_path: Path,
-    assistant: OpenCodeVoiceAssistant | OpenAIRealtimeVoiceAssistant,
-    results: queue.Queue[VoiceLoopResult],
-) -> None:
-    if VOICE_BACKEND == "openai_realtime":
-        if not isinstance(assistant, OpenAIRealtimeVoiceAssistant):
-            results.put(VoiceLoopResult(job_id=job_id, error="Realtime backend was not initialized"))
-            delete_file(wav_path)
-            return
-        run_openai_realtime_voice_loop(job_id, wav_path, assistant, results)
-        return
-
-    if not isinstance(assistant, OpenCodeVoiceAssistant):
-        results.put(VoiceLoopResult(job_id=job_id, error="OpenCode backend was not initialized"))
-        delete_file(wav_path)
-        return
-    run_opencode_voice_loop(job_id, wav_path, assistant, results)
-
-
 def start_voice_loop(
     job_id: int,
     source_path: Path,
-    assistant: OpenCodeVoiceAssistant | OpenAIRealtimeVoiceAssistant,
+    assistant: OpenAIRealtimeVoiceAssistant,
     results: queue.Queue[VoiceLoopResult],
 ) -> None:
     worker_path = source_path.with_name(f"aiy-voice-loop-{job_id}.wav")
@@ -927,45 +657,28 @@ def main() -> int:
         "- Auxiliary volume: "
         "quiet 0.35x, normal 0.65x, loud 1.00x (fixed prompt WAVs only)"
     )
-    if VOICE_BACKEND == "opencode_omlx":
-        print(
-            "- OpenCode short-term memory: "
-            f"{MEMORY_WINDOW_SEC:.0f}s idle timeout, "
-            + (
-                "legacy turn limit disabled"
-                if MEMORY_MAX_TURNS == 0
-                else f"legacy {MEMORY_MAX_TURNS} completed-turn limit"
-            )
-        )
-    else:
-        print(f"- OpenAI Realtime short-term memory: {MEMORY_WINDOW_SEC:.0f}s idle timeout")
+    print(f"- OpenAI Realtime short-term memory: {MEMORY_WINDOW_SEC:.0f}s idle timeout")
     print(
         "- Fixed household context: "
         f"{ASSISTANT_TIMEZONE}; profile "
         f"{'configured' if ASSISTANT_PROFILE_PATH.is_file() else 'not found'}"
     )
-    if VOICE_BACKEND == "opencode_omlx":
-        print(
-            f"- AI runtime: OpenCode HTTP ({OPENCODE_MODEL}; "
-            "websearch/webfetch available)"
+    print(
+        f"- AI runtime: OpenAI Realtime ({OPENAI_REALTIME_MODEL}; "
+        "direct audio, "
+        + (
+            f"conditional hosted web search via {OPENAI_WEB_SEARCH_MODEL})"
+            if OPENAI_WEB_SEARCH_ENABLED
+            else "web search disabled)"
         )
-    else:
-        print(
-            f"- AI runtime: OpenAI Realtime ({OPENAI_REALTIME_MODEL}; "
-            "direct audio, "
-            + (
-                f"conditional hosted web search via {OPENAI_WEB_SEARCH_MODEL})"
-                if OPENAI_WEB_SEARCH_ENABLED
-                else "web search disabled)"
-            )
-        )
+    )
     print(f"- Shutdown warning: {WARN_SEC:.1f}s")
     print(f"- Shutdown: {SHUTDOWN_SEC:.1f}s")
 
     led = LedController(GPIO_CHIP, LED_PIN)
-    config_error = voice_backend_config_error()
-    if config_error:
-        raise RuntimeError(config_error)
+    startup_error = config_error()
+    if startup_error:
+        raise RuntimeError(startup_error)
     assistant = create_voice_assistant()
     recorder = None
     recording_finalizing = False
@@ -1217,7 +930,7 @@ def main() -> int:
                 assistant,
                 results,
             )
-            print("[voice] ASR and TTS request started")
+            print("[voice] OpenAI Realtime request started")
         except OSError as exc:
             network_pending = False
             network_error = f"could not start voice request: {exc}"
